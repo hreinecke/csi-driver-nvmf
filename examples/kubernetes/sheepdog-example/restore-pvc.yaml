@@ -1,0 +1,16 @@
+# A new volume with the data of the snapshot
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sheepdog-pvc-restore
+spec:
+  storageClassName: csi-sheepdog-sc
+  dataSource:
+    name: sheepdog-snapshot
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

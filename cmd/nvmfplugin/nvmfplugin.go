@@ -40,6 +40,11 @@ func init() {
 	flag.StringVar(&conf.Region, "region", "test_region", "Region")
 	flag.StringVar(&conf.Version, "version", nvmf.DefaultDriverVersion, "Version")
 	flag.StringVar(&conf.NVMfVolumeMapDir, "nvmfVolumeMapDir", nvmf.DefaultVolumeMapPath, "Persistent volume")
+	flag.StringVar(&conf.Backend, "backend", "", "volume provider of the controller service: sheepdog, or none")
+	flag.StringVar(&conf.SheepdogDog, "sheepdog-dog", "dog", "sheepdog: the dog binary")
+	flag.StringVar(&conf.SheepdogAddr, "sheepdog-addr", "127.0.0.1", "sheepdog: address of a sheep")
+	flag.StringVar(&conf.SheepdogPort, "sheepdog-port", "7000", "sheepdog: port of the sheep")
+	flag.StringVar(&conf.SheepdogSubsysNqn, "sheepdog-subsysnqn", "", "sheepdog: subsystem NQN of the volumes of a StorageClass without a 'subsysNqn' parameter")
 }
 
 func main() {

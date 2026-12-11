@@ -1,0 +1,6 @@
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: csi-sheepdog-snapclass
+driver: csi.nvmf.com
+deletionPolicy: Delete

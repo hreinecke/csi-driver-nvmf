@@ -159,6 +159,21 @@ func (n *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstage
 }
 
 func (n *NodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+	// Rescan every controller of the subsystem of the volume, which
+	// updates the size of the namespace on each path
+	connectorFilePath := path.Join(DefaultVolumeMapPath, req.GetVolumeId()+".json")
+	if connector, err := GetConnectorFromFile(connectorFilePath); err == nil && connector.TargetNqn != "" {
+		n, err := rescanControllers(connector.TargetNqn)
+		if err != nil {
+			klog.Errorf("NodeExpandVolume: rescan of %s error: %v", connector.TargetNqn, err)
+			return nil, status.Errorf(codes.Internal, "NodeExpandVolume: rescan of %s error: %v", connector.TargetNqn, err)
+		}
+		if n > 0 {
+			return &csi.NodeExpandVolumeResponse{}, nil
+		}
+		klog.Warningf("NodeExpandVolume: no controller of %s, trying the volume ID", connector.TargetNqn)
+	}
+
 	deviceName, err := GetDeviceNameByVolumeID(req.VolumeId)
 	if err != nil {
 		klog.Errorf("NodeExpandVolume: Get Device by volumeID: %s error %v", req.VolumeId, err)

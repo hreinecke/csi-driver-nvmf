@@ -1,0 +1,20 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: csi-sheepdog-sc
+provisioner: csi.nvmf.com
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+parameters:
+  # The subsystem of the volumes; default --sheepdog-subsysnqn
+  subsysNqn: "nqn.2026-12.io.sheepdog:csi"
+  # The redundancy of the volumes, as for 'dog vdi create -c':
+  # a number of copies, or DATA:PARITY for erasure coding
+  copies: "3"
+  # The hosts the subsystem allows when the driver creates it, comma
+  # separated; an empty list allows any host
+  # hostNqns: "nqn.2014-08.org.nvmexpress:uuid:..."
+  # The NVMe ports the nodes connect to, semicolon separated
+  # "trtype,traddr,trsvcid"; default the NVMe ports of all the sheep,
+  # as 'dog node list' shows them
+  # portals: "tcp,192.168.122.100,4420;tcp,192.168.122.101,4420"

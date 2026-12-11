@@ -1,0 +1,14 @@
+# A block volume pods on several nodes write to; they have to coordinate
+# themselves, e.g. with NVMe reservations
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sheepdog-pvc-rwx
+spec:
+  storageClassName: csi-sheepdog-sc
+  volumeMode: Block
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi

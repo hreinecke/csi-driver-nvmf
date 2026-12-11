@@ -1,0 +1,8 @@
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: sheepdog-snapshot
+spec:
+  volumeSnapshotClassName: csi-sheepdog-snapclass
+  source:
+    persistentVolumeClaimName: sheepdog-pvc

@@ -19,10 +19,13 @@ package nvmf
 import (
 	b64 "encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/kubernetes-csi/csi-driver-nvmf/pkg/utils"
 	"k8s.io/klog/v2"
@@ -39,6 +42,37 @@ type Connector struct {
 	HostId        string
 	RetryCount    int32
 	CheckInterval int32
+	// all the ports of the subsystem, for multipathing; the target
+	// address and port above are the first of them
+	Portals []portal `json:",omitempty"`
+}
+
+// Serializes connecting and disconnecting: the volumes of a subsystem share
+// its controllers, which the last of them to go disconnects
+var connectMutex sync.Mutex
+
+// The volumes using the controllers of a subsystem have a marker file in its
+// directory in RUN_NVMF
+const volumeMarkerPrefix = "volume."
+
+func volumeMarker(nqn, volumeID string) string {
+	return filepath.Join(RUN_NVMF, nqn,
+		volumeMarkerPrefix+b64.RawURLEncoding.EncodeToString([]byte(volumeID)))
+}
+
+// volumesUsing returns how many volumes use the controllers of the subsystem
+func volumesUsing(nqn string) int {
+	entries, err := os.ReadDir(filepath.Join(RUN_NVMF, nqn))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), volumeMarkerPrefix) {
+			n++
+		}
+	}
+	return n
 }
 
 func getNvmfConnector(nvmfInfo *nvmfDiskInfo) *Connector {
@@ -73,6 +107,7 @@ func getNvmfConnector(nvmfInfo *nvmfDiskInfo) *Connector {
 		Transport:  nvmfInfo.Transport,
 		HostNqn:    hostnqn,
 		HostId:     hostid,
+		Portals:    nvmfInfo.Portals,
 	}
 }
 
@@ -88,6 +123,11 @@ func _connect(argStr string) error {
 	defer file.Close()
 
 	err = utils.WriteStringToFile(file, argStr)
+	if errors.Is(err, syscall.EALREADY) {
+		// another volume of the subsystem connected to the port
+		klog.Infof("Connect: already connected: %s", argStr)
+		return err
+	}
 	if err != nil {
 		klog.Errorf("Connect: write arg to connect file error: %v", err)
 		return err
@@ -263,36 +303,54 @@ func (c *Connector) Connect() (string, error) {
 			"RetryCount: %d, CheckInterval: %d ", c.RetryCount, c.CheckInterval)
 	}
 
-	if strings.ToLower(c.Transport) != "tcp" && strings.ToLower(c.Transport) != "rdma" {
-		return "", fmt.Errorf("csi transport only support tcp/rdma ")
+	portals := c.Portals
+	if len(portals) == 0 {
+		portals = []portal{{Transport: c.Transport, Addr: c.TargetAddr, Port: c.TargetPort}}
+	}
+	for _, p := range portals {
+		if strings.ToLower(p.Transport) != "tcp" && strings.ToLower(p.Transport) != "rdma" {
+			return "", fmt.Errorf("csi transport only support tcp/rdma ")
+		}
 	}
 
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("nqn=%s,transport=%s,traddr=%s,trsvcid=%s", c.TargetNqn, c.Transport, c.TargetAddr, c.TargetPort))
-
+	var hostOpts strings.Builder
 	if c.HostNqn != "" {
-		builder.WriteString(fmt.Sprintf(",hostnqn=%s", c.HostNqn))
+		hostOpts.WriteString(fmt.Sprintf(",hostnqn=%s", c.HostNqn))
 	}
 	if c.HostId != "" {
-		builder.WriteString(fmt.Sprintf(",hostid=%s", c.HostId))
+		hostOpts.WriteString(fmt.Sprintf(",hostid=%s", c.HostId))
 	}
-	baseString := builder.String()
 
 	devicePath := strings.Join([]string{"/dev/disk/by-id/nvme-", c.DeviceID}, "")
 
-	// connect to nvmf disk
-	err := _connect(baseString)
-	if err != nil {
+	connectMutex.Lock()
+	defer connectMutex.Unlock()
+
+	// connect to nvmf disk, on every port: another volume of the
+	// subsystem might have connected to it already
+	connected := 0
+	var err error
+	for _, p := range portals {
+		args := fmt.Sprintf("nqn=%s,transport=%s,traddr=%s,trsvcid=%s%s",
+			c.TargetNqn, p.Transport, p.Addr, p.Port, hostOpts.String())
+		cerr := _connect(args)
+		if cerr == nil || errors.Is(cerr, syscall.EALREADY) {
+			connected++
+			continue
+		}
+		klog.Warningf("Connect Volume %s: can't connect to %s port %s:%s: %v",
+			c.VolumeID, p.Transport, p.Addr, p.Port, cerr)
+		err = cerr
+	}
+	if connected == 0 {
 		return "", err
 	}
-	klog.Infof("Connect Volume %s success nqn: %s, hostnqn: %s", c.VolumeID, c.TargetNqn, c.HostNqn)
+	klog.Infof("Connect Volume %s success nqn: %s, hostnqn: %s, %d of %d ports",
+		c.VolumeID, c.TargetNqn, c.HostNqn, connected, len(portals))
 	retries := int(c.RetryCount / c.CheckInterval)
 	if exists, err := waitForPathToExist(devicePath, retries, int(c.CheckInterval), c.Transport); !exists {
 		klog.Errorf("connect nqn %s error %v, rollback!!!", c.TargetNqn, err)
-		ret := disconnectByNqn(c.TargetNqn, c.HostNqn)
-		if ret < 0 {
-			klog.Errorf("rollback error !!!")
-		}
+		c.rollback()
 		return "", err
 	}
 
@@ -300,10 +358,7 @@ func (c *Connector) Connect() (string, error) {
 	nqnPath := filepath.Join(RUN_NVMF, c.TargetNqn)
 	if err := os.MkdirAll(nqnPath, 0750); err != nil {
 		klog.Errorf("create nqn directory %s error %v, rollback!!!", c.TargetNqn, err)
-		ret := disconnectByNqn(c.TargetNqn, c.HostNqn)
-		if ret < 0 {
-			klog.Errorf("rollback error !!!")
-		}
+		c.rollback()
 		return "", err
 	}
 
@@ -313,21 +368,51 @@ func (c *Connector) Connect() (string, error) {
 		file, err := os.Create(hostnqnPath)
 		if err != nil {
 			klog.Errorf("create hostnqn file %s:%s error %v, rollback!!!", c.TargetNqn, c.HostNqn, err)
-			ret := disconnectByNqn(c.TargetNqn, c.HostNqn)
-			if ret < 0 {
-				klog.Errorf("rollback error !!!")
-			}
+			c.rollback()
 			return "", err
 		}
 		defer file.Close()
+	}
+
+	// mark the controllers used by the volume
+	if c.VolumeID != "" {
+		if err := os.WriteFile(volumeMarker(c.TargetNqn, c.VolumeID), nil, 0640); err != nil {
+			klog.Errorf("create volume marker %s:%s error %v, rollback!!!", c.TargetNqn, c.VolumeID, err)
+			c.rollback()
+			return "", err
+		}
 	}
 
 	klog.Infof("After connect we're returning devicePath: %s", devicePath)
 	return devicePath, nil
 }
 
-// we disconnect only by nqn
+// rollback disconnects a failed connect, unless other volumes use the
+// controllers of the subsystem. Called with connectMutex held.
+func (c *Connector) rollback() {
+	if n := volumesUsing(c.TargetNqn); n > 0 {
+		klog.Infof("rollback: %d other volumes use nqn %s, keep it connected", n, c.TargetNqn)
+		return
+	}
+	if ret := disconnectByNqn(c.TargetNqn, c.HostNqn); ret < 0 {
+		klog.Errorf("rollback error !!!")
+	}
+}
+
+// we disconnect only by nqn, once no volume uses its controllers anymore
 func (c *Connector) Disconnect() error {
+	connectMutex.Lock()
+	defer connectMutex.Unlock()
+
+	if c.VolumeID != "" {
+		if err := os.Remove(volumeMarker(c.TargetNqn, c.VolumeID)); err != nil && !os.IsNotExist(err) {
+			klog.Warningf("Disconnect: can't remove volume marker of %s: %v", c.VolumeID, err)
+		}
+		if n := volumesUsing(c.TargetNqn); n > 0 {
+			klog.Infof("Disconnect: %d other volumes use nqn %s, keep it connected", n, c.TargetNqn)
+			return nil
+		}
+	}
 	ret := disconnectByNqn(c.TargetNqn, c.HostNqn)
 	if ret < 0 {
 		return fmt.Errorf("Disconnect: failed to disconnect by nqn: %s ", c.TargetNqn)

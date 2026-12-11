@@ -1,0 +1,15 @@
+# A new volume with the data of another one, of the same StorageClass
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sheepdog-pvc-clone
+spec:
+  storageClassName: csi-sheepdog-sc
+  dataSource:
+    name: sheepdog-pvc
+    kind: PersistentVolumeClaim
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

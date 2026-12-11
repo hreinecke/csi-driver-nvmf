@@ -10,6 +10,8 @@ Currently it implements bare minimum of th [CSI spec](https://github.com/contain
 The CSI NVMf driver requires initiator and target kernel versions to be **Linux kernel 5.0 or newer**.
 Before using this csi driver, you should create a NVMf remote disk on the target side and record traddr/trport/trtype/nqn/deviceuuid.
 
+Alternatively the controller service can provision the volumes on a sheepdog cluster, see [sheepdog as volume provider](doc/sheepdog.md).
+
 ## Modprobe Nvmf mod on K8sNode
 
 ```

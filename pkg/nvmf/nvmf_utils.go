@@ -74,6 +74,29 @@ func GetDeviceNameByVolumeID(volumeID string) (deviceName string, err error) {
 	return tmp[len(tmp)-1], nil
 }
 
+// rescanControllers rescans the namespaces of every controller of the
+// subsystem nqn, returning how many it rescanned
+func rescanControllers(nqn string) (int, error) {
+	ctrls, err := os.ReadDir(SYS_NVMF)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, ctrl := range ctrls {
+		subsysnqn, err := os.ReadFile(filepath.Join(SYS_NVMF, ctrl.Name(), "subsysnqn"))
+		if err != nil || strings.TrimSpace(string(subsysnqn)) != nqn {
+			continue
+		}
+		scan := filepath.Join(SYS_NVMF, ctrl.Name(), "rescan_controller")
+		if err := os.WriteFile(scan, []byte("1"), 0200); err != nil {
+			return n, fmt.Errorf("rescan %s: %v", ctrl.Name(), err)
+		}
+		klog.Infof("Rescanned controller %s of %s", ctrl.Name(), nqn)
+		n++
+	}
+	return n, nil
+}
+
 func parseDeviceToControllerPath(deviceName string) string {
 	nvmfControllerPrefix := "/sys/class/block"
 	index := strings.LastIndex(deviceName, "n")

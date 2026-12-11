@@ -1,0 +1,40 @@
+# The plugin with the dog client of sheepdog, for --backend=sheepdog.
+#
+# dog is built from SHEEPDOG_BRANCH of SHEEPDOG_REPO, which has the NVMe-oF
+# support of sheepdog; the git source is resolved at every build, so a new
+# commit on the branch gets a new dog. Build the plugin with 'make' first.
+
+ARG SHEEPDOG_REPO=https://github.com/hreinecke/sheepdog.git
+ARG SHEEPDOG_BRANCH=nofuse
+
+# Like the Dockerfile.sheepdog of sheepdog
+FROM registry.opensuse.org/opensuse/bci/gcc AS dog
+ARG SHEEPDOG_REPO
+ARG SHEEPDOG_BRANCH
+
+RUN zypper --non-interactive in automake autoconf libtool diffutils nasm \
+	liburcu-devel libjson-c-devel libuuid-devel gnutls-devel zlib-devel && \
+	zypper clean -a
+
+# with the submodules, lib/isa-l in particular. Without io_uring, which the
+# default seccomp profiles of docker and Kubernetes (RuntimeDefault) don't
+# allow: epoll is all a client needs.
+ADD ${SHEEPDOG_REPO}#${SHEEPDOG_BRANCH} /usr/src/sheepdog
+WORKDIR /usr/src/sheepdog
+RUN ./autogen.sh && \
+	./configure --prefix=/usr --enable-gnutls --disable-io-uring \
+		--disable-etcd --disable-http --disable-sheepfs && \
+	make -C lib && make -C dog
+
+# Tumbleweed, as the builder, for the same glibc
+FROM registry.opensuse.org/opensuse/tumbleweed
+
+RUN zypper --non-interactive in btrfsprogs e2fsprogs xfsprogs \
+	libjson-c5 libgnutls30 libuuid1 && \
+	zypper clean -a
+COPY --from=dog /usr/src/sheepdog/dog/dog /usr/bin/dog
+# fails if a library dog needs is missing
+RUN dog help > /dev/null
+COPY ./bin/nvmfplugin .
+
+ENTRYPOINT ["/nvmfplugin"]

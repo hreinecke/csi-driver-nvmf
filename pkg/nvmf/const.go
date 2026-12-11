@@ -33,6 +33,9 @@ const (
 	DefaultDriverVersion     = "v1.0.0"
 
 	DefaultVolumeMapPath = "/var/lib/kubelet/plugins/csi.nvmf.com/volumes"
+
+	// The filesystem of a filesystem volume without a fsType
+	DefaultFsType = "btrfs"
 )
 
 type GlobalConfig struct {
@@ -44,4 +47,15 @@ type GlobalConfig struct {
 	Version            string
 	IsControllerServer bool
 	LogLevel           string
+
+	// The volume provider of the controller service: "" for none,
+	// "sheepdog" for a sheepdog cluster
+	Backend string
+
+	// sheepdog: the dog binary, the sheep it talks to, and the subsystem
+	// of the volumes of a StorageClass without a 'subsysNqn' parameter
+	SheepdogDog       string
+	SheepdogAddr      string
+	SheepdogPort      string
+	SheepdogSubsysNqn string
 }

@@ -31,9 +31,10 @@ type driver struct {
 	region       string
 	volumeMapDir string
 
-	idServer         *IdentityServer
-	nodeServer       *NodeServer
-	controllerServer *ControllerServer
+	idServer   *IdentityServer
+	nodeServer *NodeServer
+	// nil unless this is a controller service too
+	controllerServer csi.ControllerServer
 
 	cap   []*csi.VolumeCapability_AccessMode
 	cscap []*csi.ControllerServiceCapability
@@ -57,15 +58,43 @@ func NewDriver(conf *GlobalConfig) *driver {
 }
 
 func (d *driver) Run(conf *GlobalConfig) {
-	d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{})
-	d.AddVolumeCapabilityAccessModes([]csi.VolumeCapability_AccessMode_Mode{
-		csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
-	})
+	switch conf.Backend {
+	case "":
+		d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{})
+	case "sheepdog":
+		d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{
+			csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
+			csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
+			csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
+			csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS,
+			csi.ControllerServiceCapability_RPC_CLONE_VOLUME,
+		})
+	default:
+		klog.Fatalf("unknown backend %q", conf.Backend)
+	}
+	if conf.Backend == "sheepdog" {
+		// see checkCapabilities()
+		d.AddVolumeCapabilityAccessModes([]csi.VolumeCapability_AccessMode_Mode{
+			csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+			csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+			csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+			csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+		})
+	} else {
+		d.AddVolumeCapabilityAccessModes([]csi.VolumeCapability_AccessMode_Mode{
+			csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+		})
+	}
 
 	d.idServer = NewIdentityServer(d)
 	d.nodeServer = NewNodeServer(d)
 	if conf.IsControllerServer {
-		d.controllerServer = NewControllerServer(d)
+		cs := NewControllerServer(d)
+		if conf.Backend == "sheepdog" {
+			d.controllerServer = NewSheepdogControllerServer(cs, conf)
+		} else {
+			d.controllerServer = cs
+		}
 	}
 
 	klog.Infof("Starting csi-plugin Driver: %v", d.name)

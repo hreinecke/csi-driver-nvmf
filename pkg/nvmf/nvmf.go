@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/exec"
 	"k8s.io/utils/mount"
@@ -37,6 +38,8 @@ type nvmfDiskInfo struct {
 	Transport string
 	HostId    string
 	HostNqn   string
+	// all the ports of the subsystem, for multipathing
+	Portals []portal
 }
 
 func getNVMfDiskInfo(req *csi.NodePublishVolumeRequest) (*nvmfDiskInfo, error) {
@@ -63,6 +66,16 @@ func getNVMfDiskInfo(req *csi.NodePublishVolumeRequest) (*nvmfDiskInfo, error) {
 	}
 	nqn := volOpts["nqn"]
 
+	portals, err := parsePortals(volOpts[ctxPortals])
+	if err != nil {
+		return nil, fmt.Errorf("volID: %s: %v", volName, err)
+	}
+	if len(portals) > 0 && targetTrAddr == "" {
+		targetTrType = portals[0].Transport
+		targetTrAddr = portals[0].Addr
+		targetTrPort = portals[0].Port
+	}
+
 	if targetTrAddr == "" || nqn == "" || targetTrPort == "" || targetTrType == "" || deviceID == "" {
 		return nil, fmt.Errorf("some nvme target info is missing, volID: %s ", volName)
 	}
@@ -76,11 +89,91 @@ func getNVMfDiskInfo(req *csi.NodePublishVolumeRequest) (*nvmfDiskInfo, error) {
 		Transport: targetTrType,
 		HostNqn:   devHostNqn,
 		HostId:    devHostId,
+		Portals:   portals,
 	}, nil
+}
+
+// isReadOnly returns whether the volume is to be published read-only: as
+// requested, or for a read-only access mode, which several nodes might
+// publish at the same time
+func isReadOnly(req *csi.NodePublishVolumeRequest) bool {
+	if req.GetReadonly() {
+		return true
+	}
+	switch req.GetVolumeCapability().GetAccessMode().GetMode() {
+	case csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
+		return true
+	}
+	return false
+}
+
+// noRecoveryOptions returns the mount options which keep a read-only mount
+// of the filesystem fsType from replaying its journal: even a read-only
+// mount writes to the device to do that, under the feet of another node
+// which might have it mounted, and might find a journal another node is
+// still writing.
+func noRecoveryOptions(fsType string) []string {
+	switch fsType {
+	case "ext3", "ext4":
+		return []string{"noload"}
+	case "xfs":
+		return []string{"norecovery"}
+	case "btrfs":
+		return []string{"nologreplay"}
+	}
+	return nil
+}
+
+// BLKROSET of linux/fs.h, _IO(0x12, 93)
+const blkROSet = 0x125d
+
+// setDeviceReadOnly sets or clears the read-only flag of the block device
+func setDeviceReadOnly(devicePath string, ro bool) error {
+	f, err := os.Open(devicePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	v := 0
+	if ro {
+		v = 1
+	}
+	return unix.IoctlSetPointerInt(int(f.Fd()), blkROSet, v)
+}
+
+// readOnlyMode returns whether the access mode of the volume is a read-only
+// one, which every publish of the volume has
+func readOnlyMode(req *csi.NodePublishVolumeRequest) bool {
+	switch req.GetVolumeCapability().GetAccessMode().GetMode() {
+	case csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
+		return true
+	}
+	return false
 }
 
 func AttachDisk(req *csi.NodePublishVolumeRequest, devicePath string) error {
 	mounter := &mount.SafeFormatAndMount{Interface: mount.New(""), Exec: exec.New()}
+	readonly := isReadOnly(req)
+
+	// A read-only bind mount doesn't keep anybody from writing to a
+	// device node, and a read-only mount of a filesystem doesn't keep the
+	// filesystem from writing to the device; only the device itself
+	// does. That is the device of the volume on this node, though, so
+	// only for the read-only access modes, which every publish of the
+	// volume has; publishing it with a writer mode clears it again. A
+	// read-only publish of a volume others write to on this node is up
+	// to the bind mount, and to the container runtime.
+	if readOnlyMode(req) {
+		if err := setDeviceReadOnly(devicePath, true); err != nil {
+			return fmt.Errorf("can't make %s read-only: %v", devicePath, err)
+		}
+	} else if !req.GetReadonly() {
+		if err := setDeviceReadOnly(devicePath, false); err != nil {
+			return fmt.Errorf("can't make %s writable: %v", devicePath, err)
+		}
+	}
 
 	targetPath := req.GetTargetPath()
 	if req.GetVolumeCapability().GetBlock() != nil {
@@ -111,7 +204,11 @@ func AttachDisk(req *csi.NodePublishVolumeRequest, devicePath string) error {
 				return nil
 			}
 		}
-		if err := mounter.MountSensitive(devicePath, targetPath, "", []string{"bind"}, nil); err != nil {
+		bindOptions := []string{"bind"}
+		if readonly {
+			bindOptions = append(bindOptions, "ro")
+		}
+		if err := mounter.MountSensitive(devicePath, targetPath, "", bindOptions, nil); err != nil {
 			klog.Errorf("AttachDisk: failed to mount Device %s to %s, err: %v", devicePath, targetPath, err.Error())
 			return fmt.Errorf("failed to mount Device %s to %s, err: %v", devicePath, targetPath, err.Error())
 		}
@@ -150,13 +247,28 @@ func AttachDisk(req *csi.NodePublishVolumeRequest, devicePath string) error {
 		}
 
 		fsType := req.GetVolumeCapability().GetMount().GetFsType()
-		readonly := req.GetReadonly()
 		mountOptions := req.GetVolumeCapability().GetMount().GetMountFlags()
 
-		options := []string{""}
+		var options []string
 		if readonly {
+			// FormatAndMount doesn't format a disk it mounts
+			// read-only, so the filesystem is the one on it
+			existing, err := mounter.GetDiskFormat(devicePath)
+			if err != nil {
+				return fmt.Errorf("can't detect the filesystem on %s: %v", devicePath, err)
+			}
+			if existing == "" {
+				return fmt.Errorf("can't mount %s read-only, it has no filesystem", devicePath)
+			}
+			if fsType == "" {
+				fsType = existing
+			}
 			options = append(options, "ro")
+			options = append(options, noRecoveryOptions(existing)...)
 		} else {
+			if fsType == "" {
+				fsType = DefaultFsType
+			}
 			options = append(options, "rw")
 		}
 		options = append(options, mountOptions...)
